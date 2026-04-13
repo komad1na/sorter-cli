@@ -95,19 +95,25 @@ def select_extensions(groups: dict) -> list:
 
     while True:
         header("SELECT EXTENSIONS")
-        print(f"{C.DIM}Enter number(s) to toggle, 'a' all, 'n' none, 'd' done{C.RESET}\n")
         for i, ext in enumerate(exts, 1):
             mark = f"{C.GREEN}[x]{C.RESET}" if ext in selected else f"{C.DIM}[ ]{C.RESET}"
             count = len(groups[ext])
             print(f"  {mark} {C.CYAN}{i:>2}.{C.RESET} {C.MAGENTA}.{ext}{C.RESET} {C.DIM}({count} files){C.RESET}")
-        print()
+        print(f"\n{C.DIM}Commands:{C.RESET}")
+        print(f"  {C.CYAN}1 2 3{C.RESET}     toggle by number (space or comma separated)")
+        print(f"  {C.CYAN}all{C.RESET}       select all")
+        print(f"  {C.CYAN}none{C.RESET}      clear selection")
+        print(f"  {C.CYAN}done{C.RESET}      confirm and continue")
+        print(f"  {C.CYAN}cancel{C.RESET}    go back\n")
         raw = input(f"{C.GREEN}> {C.RESET}").strip().lower()
-        if raw == "d":
+        if raw in ("done", "d", ""):
             return [e for e in exts if e in selected]
-        if raw == "a":
+        if raw in ("cancel", "q"):
+            return []
+        if raw in ("all", "a"):
             selected = set(exts)
             continue
-        if raw == "n":
+        if raw in ("none", "n"):
             selected = set()
             continue
         for part in raw.replace(",", " ").split():
@@ -228,6 +234,87 @@ def delete_files(folder: Path):
                 print(f"  {C.RED}✗{C.RESET} {f.name} {C.DIM}({e}){C.RESET}")
     print()
     print(f"{C.GREEN}Deleted {deleted} files.{C.RESET}\n")
+    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+
+
+def delete_folders(folder: Path):
+    subs = sorted([d for d in folder.iterdir() if d.is_dir()])
+    if not subs:
+        header("DELETE FOLDERS")
+        print(f"{C.RED}No subfolders found.{C.RESET}\n")
+        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        return
+
+    selected = set()
+    while True:
+        header("DELETE FOLDERS")
+        for i, d in enumerate(subs, 1):
+            mark = f"{C.GREEN}[x]{C.RESET}" if i - 1 in selected else f"{C.DIM}[ ]{C.RESET}"
+            try:
+                size = folder_size(d)
+                count = sum(1 for _ in d.rglob("*") if _.is_file())
+                info = f"{C.DIM}({count} files, {human_size(size)}){C.RESET}"
+            except OSError:
+                info = f"{C.DIM}(unreadable){C.RESET}"
+            print(f"  {mark} {C.CYAN}{i:>2}.{C.RESET} {C.YELLOW}{d.name}/{C.RESET} {info}")
+        print(f"\n{C.DIM}Commands:{C.RESET}")
+        print(f"  {C.CYAN}1 2 3{C.RESET}     toggle by number (space or comma separated)")
+        print(f"  {C.CYAN}all{C.RESET}       select all")
+        print(f"  {C.CYAN}none{C.RESET}      clear selection")
+        print(f"  {C.CYAN}done{C.RESET}      confirm and continue")
+        print(f"  {C.CYAN}cancel{C.RESET}    go back\n")
+        raw = input(f"{C.GREEN}> {C.RESET}").strip().lower()
+        if raw in ("cancel", "q"):
+            return
+        if raw in ("done", "d", ""):
+            break
+        if raw in ("all", "a"):
+            selected = set(range(len(subs)))
+            continue
+        if raw in ("none", "n"):
+            selected = set()
+            continue
+        for part in raw.replace(",", " ").split():
+            if part.isdigit():
+                idx = int(part) - 1
+                if 0 <= idx < len(subs):
+                    if idx in selected:
+                        selected.remove(idx)
+                    else:
+                        selected.add(idx)
+
+    chosen = [subs[i] for i in sorted(selected)]
+    if not chosen:
+        return
+
+    header("DELETE FOLDERS")
+    total_files = 0
+    total_size = 0
+    for d in chosen:
+        try:
+            total_size += folder_size(d)
+            total_files += sum(1 for _ in d.rglob("*") if _.is_file())
+        except OSError:
+            pass
+        print(f"  {C.RED}{d.name}/{C.RESET}")
+    print()
+    print(f"{C.RED}{C.BOLD}WARNING:{C.RESET} deleting {C.RED}{len(chosen)}{C.RESET} folders "
+          f"({total_files} files, {human_size(total_size)}). This cannot be undone!")
+    confirm = input(f"{C.YELLOW}Type 'YES' to confirm: {C.RESET}").strip()
+    if confirm != "YES":
+        print(f"{C.DIM}Cancelled.{C.RESET}")
+        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        return
+
+    deleted = 0
+    for d in chosen:
+        try:
+            shutil.rmtree(d)
+            print(f"  {C.GREEN}✓{C.RESET} {d.name}/")
+            deleted += 1
+        except OSError as e:
+            print(f"  {C.RED}✗{C.RESET} {d.name}/ {C.DIM}({e}){C.RESET}")
+    print(f"\n{C.GREEN}Deleted {deleted} folders.{C.RESET}\n")
     input(f"{C.DIM}Press Enter to continue...{C.RESET}")
 
 
@@ -574,9 +661,10 @@ def main():
         print(f"   {C.CYAN} 9.{C.RESET} Find duplicates")
         print(f"  {C.BOLD}Clean{C.RESET}")
         print(f"   {C.CYAN}10.{C.RESET} {C.RED}Delete by extension{C.RESET}")
-        print(f"   {C.CYAN}11.{C.RESET} {C.RED}Clean empty files/folders{C.RESET}")
+        print(f"   {C.CYAN}11.{C.RESET} {C.RED}Delete subfolders{C.RESET}")
+        print(f"   {C.CYAN}12.{C.RESET} {C.RED}Clean empty files/folders{C.RESET}")
         print(f"  {C.BOLD}Other{C.RESET}")
-        print(f"   {C.CYAN}12.{C.RESET} Change folder")
+        print(f"   {C.CYAN}13.{C.RESET} Change folder")
         print(f"   {C.CYAN} 0.{C.RESET} Exit\n")
         choice = input(f"{C.GREEN}> {C.RESET}").strip()
 
@@ -601,8 +689,10 @@ def main():
         elif choice == "10":
             delete_files(folder)
         elif choice == "11":
-            clean_empty(folder)
+            delete_folders(folder)
         elif choice == "12":
+            clean_empty(folder)
+        elif choice == "13":
             folder = choose_folder(folder)
         elif choice == "0":
             print(f"{C.CYAN}Goodbye!{C.RESET}")
