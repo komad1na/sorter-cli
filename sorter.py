@@ -1,14 +1,17 @@
-import os
-import shutil
 import hashlib
 import json
+import os
+import shutil
+import sys
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from collections import defaultdict
 
 UNDO_LOG = ".sorter_undo.json"
+NO_EXT_FOLDER = "no_extension"
+HASH_CHUNK = 64 * 1024
 
-# ANSI colors
+
 class C:
     RESET = "\033[0m"
     BOLD = "\033[1m"
@@ -16,35 +19,58 @@ class C:
     RED = "\033[31m"
     GREEN = "\033[32m"
     YELLOW = "\033[33m"
-    BLUE = "\033[34m"
     MAGENTA = "\033[35m"
     CYAN = "\033[36m"
     WHITE = "\033[37m"
 
-# Enable ANSI on Windows
-if os.name == "nt":
-    os.system("")
-
-NO_EXT_FOLDER = "no_extension"
-
 
 def human_size(n: int) -> str:
+    size = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024:
-            return f"{n:.1f}{unit}" if unit != "B" else f"{n}{unit}"
-        n /= 1024
-    return f"{n:.1f}PB"
+        if size < 1024:
+            return f"{int(size)}{unit}" if unit == "B" else f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}PB"
 
 
 def folder_size(p: Path) -> int:
-    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+    total = 0
+    for f in p.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError as e:
+            warn(f"stat failed: {f} ({e})")
+    return total
 
 
-def clear():
+def file_hash(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        while chunk := fh.read(HASH_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def warn(msg: str) -> None:
+    print(f"{C.DIM}[warn]{C.RESET} {msg}", file=sys.stderr)
+
+
+def pause() -> None:
+    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+
+
+def empty_msg(title: str, message: str) -> None:
+    header(title)
+    print(f"{C.RED}{message}{C.RESET}\n")
+    pause()
+
+
+def clear() -> None:
     os.system("cls" if os.name == "nt" else "clear")
 
 
-def header(title):
+def header(title: str) -> None:
     clear()
     bar = "═" * 56
     print(f"{C.CYAN}╔{bar}╗{C.RESET}")
@@ -52,10 +78,10 @@ def header(title):
     print(f"{C.CYAN}╚{bar}╝{C.RESET}\n")
 
 
-def scan(folder: Path):
-    groups = defaultdict(list)
+def scan(folder: Path) -> dict[str, list[Path]]:
+    groups: dict[str, list[Path]] = defaultdict(list)
     for entry in folder.iterdir():
-        if entry.is_file():
+        if entry.is_file() and entry.name != UNDO_LOG:
             ext = entry.suffix.lower().lstrip(".") or NO_EXT_FOLDER
             groups[ext].append(entry)
     return dict(sorted(groups.items()))
@@ -71,12 +97,12 @@ def choose_folder(current: Path) -> Path:
     p = Path(raw).expanduser()
     if not p.exists() or not p.is_dir():
         print(f"{C.RED}Folder does not exist.{C.RESET}")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return current
     return p
 
 
-def preview(folder: Path):
+def preview(folder: Path) -> None:
     header("FILE PREVIEW")
     print(f"{C.DIM}Folder:{C.RESET} {C.YELLOW}{folder}{C.RESET}\n")
     groups = scan(folder)
@@ -86,10 +112,10 @@ def preview(folder: Path):
         for ext, files in groups.items():
             print(f"  {C.MAGENTA}.{ext}{C.RESET} {C.DIM}({len(files)}){C.RESET}")
     print()
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def select_extensions(groups: dict) -> list:
+def select_extensions(groups: dict[str, list[Path]]) -> list[str]:
     exts = list(groups.keys())
     selected = set(exts)  # default: all selected
 
@@ -127,12 +153,19 @@ def select_extensions(groups: dict) -> list:
                         selected.add(ext)
 
 
-def sort_files(folder: Path, dry_run: bool):
+def write_undo_log(folder: Path, move_log: list[dict[str, str]]) -> None:
+    if not move_log:
+        return
+    try:
+        (folder / UNDO_LOG).write_text(json.dumps(move_log, indent=2))
+    except OSError as e:
+        warn(f"could not write undo log: {e}")
+
+
+def sort_files(folder: Path, dry_run: bool) -> None:
     groups = scan(folder)
     if not groups:
-        header("SORT")
-        print(f"{C.RED}No files to sort.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        empty_msg("SORT", "No files to sort.")
         return
 
     chosen = select_extensions(groups)
@@ -142,7 +175,9 @@ def sort_files(folder: Path, dry_run: bool):
     header("DRY RUN" if dry_run else "SORTING")
     print(f"{C.DIM}Folder:{C.RESET} {C.YELLOW}{folder}{C.RESET}\n")
     moved = 0
-    created_targets = []
+    move_log: list[dict[str, str]] = []
+    created_targets: list[tuple[str, Path]] = []
+
     for ext in chosen:
         target = folder / ext
         print(f"{C.CYAN}→ .{ext}{C.RESET} {C.DIM}to {target.name}/{C.RESET}")
@@ -153,41 +188,43 @@ def sort_files(folder: Path, dry_run: bool):
             dest = target / f.name
             if dry_run:
                 print(f"  {C.DIM}[dry]{C.RESET} {f.name}")
-            else:
-                if dest.exists():
-                    print(f"  {C.YELLOW}skip{C.RESET} {f.name} {C.DIM}(already exists){C.RESET}")
-                    continue
+                continue
+            if dest.exists():
+                print(f"  {C.YELLOW}skip{C.RESET} {f.name} {C.DIM}(already exists){C.RESET}")
+                continue
+            try:
                 shutil.move(str(f), str(dest))
-                print(f"  {C.GREEN}✓{C.RESET} {f.name}")
-                moved += 1
+            except OSError as e:
+                print(f"  {C.RED}fail{C.RESET} {f.name} {C.DIM}({e}){C.RESET}")
+                continue
+            move_log.append({"src": str(f), "dest": str(dest)})
+            moved += 1
+            print(f"  {C.GREEN}✓{C.RESET} {f.name}")
 
-    move_log = []
     if not dry_run and created_targets:
         print()
         for ext, target in created_targets:
             size = folder_size(target)
             new_name = f"{ext}_{human_size(size)}"
             new_path = folder / new_name
-            final_target = target
             if new_path.exists() and new_path != target:
                 print(f"  {C.YELLOW}skip rename{C.RESET} {target.name} {C.DIM}({new_name} exists){C.RESET}")
-            else:
-                try:
-                    target.rename(new_path)
-                    final_target = new_path
-                    print(f"  {C.MAGENTA}⤷{C.RESET} {target.name} → {C.BOLD}{new_name}{C.RESET}")
-                except OSError as e:
-                    print(f"  {C.RED}rename fail{C.RESET} {target.name} {C.DIM}({e}){C.RESET}")
-            for f in groups[ext]:
-                dest = final_target / f.name
-                if dest.exists():
-                    move_log.append({"src": str(f), "dest": str(dest)})
+                continue
+            try:
+                target.rename(new_path)
+            except OSError as e:
+                print(f"  {C.RED}rename fail{C.RESET} {target.name} {C.DIM}({e}){C.RESET}")
+                continue
+            print(f"  {C.MAGENTA}⤷{C.RESET} {target.name} → {C.BOLD}{new_name}{C.RESET}")
+            # Update undo log entries to point at the renamed folder
+            target_str = str(target)
+            new_target_str = str(new_path)
+            for entry in move_log:
+                if entry["dest"].startswith(target_str + os.sep):
+                    entry["dest"] = new_target_str + entry["dest"][len(target_str):]
 
-    if not dry_run and move_log:
-        try:
-            (folder / UNDO_LOG).write_text(json.dumps(move_log, indent=2))
-        except OSError:
-            pass
+    if not dry_run:
+        write_undo_log(folder, move_log)
 
     print()
     if dry_run:
@@ -195,15 +232,13 @@ def sort_files(folder: Path, dry_run: bool):
     else:
         print(f"{C.GREEN}Moved {moved} files.{C.RESET}")
     print()
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def delete_files(folder: Path):
+def delete_files(folder: Path) -> None:
     groups = scan(folder)
     if not groups:
-        header("DELETE")
-        print(f"{C.RED}No files found.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        empty_msg("DELETE", "No files found.")
         return
 
     chosen = select_extensions(groups)
@@ -220,7 +255,7 @@ def delete_files(folder: Path):
     confirm = input(f"{C.YELLOW}Type 'YES' to confirm: {C.RESET}").strip()
     if confirm != "YES":
         print(f"{C.DIM}Cancelled.{C.RESET}")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     deleted = 0
@@ -234,25 +269,23 @@ def delete_files(folder: Path):
                 print(f"  {C.RED}✗{C.RESET} {f.name} {C.DIM}({e}){C.RESET}")
     print()
     print(f"{C.GREEN}Deleted {deleted} files.{C.RESET}\n")
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def delete_folders(folder: Path):
+def delete_folders(folder: Path) -> None:
     subs = sorted([d for d in folder.iterdir() if d.is_dir()])
     if not subs:
-        header("DELETE FOLDERS")
-        print(f"{C.RED}No subfolders found.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        empty_msg("DELETE FOLDERS", "No subfolders found.")
         return
 
-    selected = set()
+    selected: set[int] = set()
     while True:
         header("DELETE FOLDERS")
         for i, d in enumerate(subs, 1):
             mark = f"{C.GREEN}[x]{C.RESET}" if i - 1 in selected else f"{C.DIM}[ ]{C.RESET}"
             try:
                 size = folder_size(d)
-                count = sum(1 for _ in d.rglob("*") if _.is_file())
+                count = sum(1 for f in d.rglob("*") if f.is_file())
                 info = f"{C.DIM}({count} files, {human_size(size)}){C.RESET}"
             except OSError:
                 info = f"{C.DIM}(unreadable){C.RESET}"
@@ -293,9 +326,9 @@ def delete_folders(folder: Path):
     for d in chosen:
         try:
             total_size += folder_size(d)
-            total_files += sum(1 for _ in d.rglob("*") if _.is_file())
-        except OSError:
-            pass
+            total_files += sum(1 for f in d.rglob("*") if f.is_file())
+        except OSError as e:
+            warn(f"count failed: {d} ({e})")
         print(f"  {C.RED}{d.name}/{C.RESET}")
     print()
     print(f"{C.RED}{C.BOLD}WARNING:{C.RESET} deleting {C.RED}{len(chosen)}{C.RESET} folders "
@@ -303,7 +336,7 @@ def delete_folders(folder: Path):
     confirm = input(f"{C.YELLOW}Type 'YES' to confirm: {C.RESET}").strip()
     if confirm != "YES":
         print(f"{C.DIM}Cancelled.{C.RESET}")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     deleted = 0
@@ -315,38 +348,37 @@ def delete_folders(folder: Path):
         except OSError as e:
             print(f"  {C.RED}✗{C.RESET} {d.name}/ {C.DIM}({e}){C.RESET}")
     print(f"\n{C.GREEN}Deleted {deleted} folders.{C.RESET}\n")
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def find_duplicates(folder: Path):
+def find_duplicates(folder: Path) -> None:
     header("DUPLICATE FINDER")
     print(f"{C.DIM}Scanning...{C.RESET}\n")
-    by_size = defaultdict(list)
+    by_size: dict[int, list[Path]] = defaultdict(list)
     for f in folder.rglob("*"):
-        if f.is_file() and f.name != UNDO_LOG:
-            try:
+        try:
+            if f.is_file() and f.name != UNDO_LOG:
                 by_size[f.stat().st_size].append(f)
-            except OSError:
-                pass
+        except OSError as e:
+            warn(f"stat failed: {f} ({e})")
 
-    dupes = []
+    dupes: list[tuple[int, list[Path]]] = []
     for size, files in by_size.items():
         if len(files) < 2 or size == 0:
             continue
-        by_hash = defaultdict(list)
+        by_hash: dict[str, list[Path]] = defaultdict(list)
         for f in files:
             try:
-                h = hashlib.md5(f.read_bytes()).hexdigest()
-                by_hash[h].append(f)
-            except OSError:
-                pass
+                by_hash[file_hash(f)].append(f)
+            except OSError as e:
+                warn(f"hash failed: {f} ({e})")
         for group in by_hash.values():
             if len(group) > 1:
                 dupes.append((size, group))
 
     if not dupes:
         print(f"{C.GREEN}No duplicates found.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     total_waste = 0
@@ -369,105 +401,94 @@ def find_duplicates(folder: Path):
                 try:
                     f.unlink()
                     deleted += 1
-                except OSError:
-                    pass
+                except OSError as e:
+                    warn(f"delete failed: {f} ({e})")
         print(f"{C.GREEN}Deleted {deleted} duplicates.{C.RESET}")
     else:
         print(f"{C.DIM}Cancelled.{C.RESET}")
     print()
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def sort_by_date(folder: Path):
-    header("SORT BY DATE")
+def _bucket_sort(folder: Path, title: str, bucket_for) -> None:
+    header(title)
     files = [f for f in folder.iterdir() if f.is_file() and f.name != UNDO_LOG]
     if not files:
         print(f"{C.RED}No files.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
-    move_log = []
+    move_log: list[dict[str, str]] = []
     for f in files:
-        bucket = datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m")
+        try:
+            bucket = bucket_for(f)
+        except OSError as e:
+            warn(f"stat failed: {f} ({e})")
+            continue
         target = folder / bucket
         target.mkdir(exist_ok=True)
         dest = target / f.name
         if dest.exists():
             print(f"  {C.YELLOW}skip{C.RESET} {f.name}")
             continue
-        shutil.move(str(f), str(dest))
+        try:
+            shutil.move(str(f), str(dest))
+        except OSError as e:
+            print(f"  {C.RED}fail{C.RESET} {f.name} {C.DIM}({e}){C.RESET}")
+            continue
         move_log.append({"src": str(f), "dest": str(dest)})
         print(f"  {C.GREEN}✓{C.RESET} {f.name} {C.DIM}→ {bucket}/{C.RESET}")
 
-    if move_log:
-        try:
-            (folder / UNDO_LOG).write_text(json.dumps(move_log, indent=2))
-        except OSError:
-            pass
+    write_undo_log(folder, move_log)
     print(f"\n{C.GREEN}Moved {len(move_log)} files.{C.RESET}\n")
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def sort_by_size(folder: Path):
-    header("SORT BY SIZE")
-    files = [f for f in folder.iterdir() if f.is_file() and f.name != UNDO_LOG]
-    if not files:
-        print(f"{C.RED}No files.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
-        return
+def sort_by_date(folder: Path) -> None:
+    def bucket_for(f: Path) -> str:
+        return datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m")
+    _bucket_sort(folder, "SORT BY DATE", bucket_for)
 
-    def bucket_of(size):
+
+def sort_by_size(folder: Path) -> None:
+    def bucket_for(f: Path) -> str:
+        size = f.stat().st_size
         if size < 1024 * 1024:
-            return "small"  # <1MB
+            return "small"
         if size < 100 * 1024 * 1024:
-            return "medium"  # <100MB
+            return "medium"
         return "large"
-
-    move_log = []
-    for f in files:
-        bucket = bucket_of(f.stat().st_size)
-        target = folder / bucket
-        target.mkdir(exist_ok=True)
-        dest = target / f.name
-        if dest.exists():
-            print(f"  {C.YELLOW}skip{C.RESET} {f.name}")
-            continue
-        shutil.move(str(f), str(dest))
-        move_log.append({"src": str(f), "dest": str(dest)})
-        print(f"  {C.GREEN}✓{C.RESET} {f.name} {C.DIM}→ {bucket}/{C.RESET}")
-
-    if move_log:
-        try:
-            (folder / UNDO_LOG).write_text(json.dumps(move_log, indent=2))
-        except OSError:
-            pass
-    print(f"\n{C.GREEN}Moved {len(move_log)} files.{C.RESET}\n")
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    _bucket_sort(folder, "SORT BY SIZE", bucket_for)
 
 
-def clean_empty(folder: Path):
+def clean_empty(folder: Path) -> None:
     header("EMPTY CLEANER")
-    empty_files = []
-    for f in folder.rglob("*"):
-        if f.is_file() and f.name != UNDO_LOG:
-            try:
-                if f.stat().st_size == 0:
-                    empty_files.append(f)
-            except OSError:
-                pass
+    empty_files: list[Path] = []
+    empty_dirs: list[Path] = []
 
-    empty_dirs = []
-    for d in sorted(folder.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if d.is_dir():
+    # Single bottom-up walk — safer for ordered deletion
+    for dirpath, _dirnames, filenames in os.walk(folder, topdown=False):
+        d = Path(dirpath)
+        for name in filenames:
+            if name == UNDO_LOG:
+                continue
+            fp = d / name
             try:
-                if not any(d.iterdir()):
-                    empty_dirs.append(d)
-            except OSError:
-                pass
+                if fp.stat().st_size == 0:
+                    empty_files.append(fp)
+            except OSError as e:
+                warn(f"stat failed: {fp} ({e})")
+        if d == folder:
+            continue
+        try:
+            if not any(d.iterdir()):
+                empty_dirs.append(d)
+        except OSError as e:
+            warn(f"iterdir failed: {d} ({e})")
 
     if not empty_files and not empty_dirs:
         print(f"{C.GREEN}Nothing to clean.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     print(f"{C.YELLOW}Empty files:{C.RESET} {len(empty_files)}")
@@ -484,7 +505,7 @@ def clean_empty(folder: Path):
     confirm = input(f"\n{C.YELLOW}Type 'YES' to delete all: {C.RESET}").strip()
     if confirm != "YES":
         print(f"{C.DIM}Cancelled.{C.RESET}")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     d_files = 0
@@ -492,32 +513,32 @@ def clean_empty(folder: Path):
         try:
             f.unlink()
             d_files += 1
-        except OSError:
-            pass
+        except OSError as e:
+            warn(f"delete failed: {f} ({e})")
     d_dirs = 0
     for d in empty_dirs:
         try:
             d.rmdir()
             d_dirs += 1
-        except OSError:
-            pass
+        except OSError as e:
+            warn(f"rmdir failed: {d} ({e})")
     print(f"\n{C.GREEN}Deleted {d_files} files, {d_dirs} folders.{C.RESET}\n")
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def undo_last(folder: Path):
+def undo_last(folder: Path) -> None:
     header("UNDO LAST SORT")
     log_path = folder / UNDO_LOG
     if not log_path.exists():
         print(f"{C.RED}No undo log found.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     try:
         moves = json.loads(log_path.read_text())
     except (OSError, json.JSONDecodeError):
         print(f"{C.RED}Undo log is corrupted.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     print(f"{C.DIM}Will restore {len(moves)} files to original locations.{C.RESET}\n")
@@ -526,7 +547,7 @@ def undo_last(folder: Path):
         return
 
     restored = 0
-    touched_dirs = set()
+    touched_dirs: set[Path] = set()
     for m in moves:
         src, dest = Path(m["src"]), Path(m["dest"])
         if not dest.exists():
@@ -541,32 +562,31 @@ def undo_last(folder: Path):
         except OSError as e:
             print(f"  {C.RED}✗{C.RESET} {dest.name} {C.DIM}({e}){C.RESET}")
 
-    # Clean up now-empty target dirs
     for d in touched_dirs:
         try:
             if d.exists() and not any(d.iterdir()):
                 d.rmdir()
-        except OSError:
-            pass
+        except OSError as e:
+            warn(f"rmdir failed: {d} ({e})")
 
     try:
         log_path.unlink()
-    except OSError:
-        pass
+    except OSError as e:
+        warn(f"unlink log failed: {e}")
     print(f"\n{C.GREEN}Restored {restored} files.{C.RESET}\n")
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def find_large(folder: Path):
+def find_large(folder: Path) -> None:
     header("LARGEST FILES")
     print(f"{C.DIM}Scanning recursively...{C.RESET}\n")
-    entries = []
+    entries: list[tuple[int, Path]] = []
     for f in folder.rglob("*"):
-        if f.is_file() and f.name != UNDO_LOG:
-            try:
+        try:
+            if f.is_file() and f.name != UNDO_LOG:
                 entries.append((f.stat().st_size, f))
-            except OSError:
-                pass
+        except OSError as e:
+            warn(f"stat failed: {f} ({e})")
     entries.sort(reverse=True, key=lambda x: x[0])
     top = entries[:20]
     if not top:
@@ -576,22 +596,22 @@ def find_large(folder: Path):
             rel = f.relative_to(folder)
             print(f"  {C.CYAN}{i:>2}.{C.RESET} {C.YELLOW}{human_size(size):>10}{C.RESET}  {rel}")
     print()
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def stats_dashboard(folder: Path):
+def stats_dashboard(folder: Path) -> None:
     header("STATS DASHBOARD")
-    entries = []
+    entries: list[tuple[Path, os.stat_result]] = []
     for f in folder.rglob("*"):
-        if f.is_file() and f.name != UNDO_LOG:
-            try:
+        try:
+            if f.is_file() and f.name != UNDO_LOG:
                 entries.append((f, f.stat()))
-            except OSError:
-                pass
+        except OSError as e:
+            warn(f"stat failed: {f} ({e})")
 
     if not entries:
         print(f"{C.RED}No files.{C.RESET}\n")
-        input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+        pause()
         return
 
     total_size = sum(st.st_size for _, st in entries)
@@ -599,8 +619,7 @@ def stats_dashboard(folder: Path):
     print(f"{C.DIM}Total files:{C.RESET} {C.BOLD}{total_files}{C.RESET}")
     print(f"{C.DIM}Total size:{C.RESET}  {C.BOLD}{human_size(total_size)}{C.RESET}\n")
 
-    # By extension
-    by_ext = defaultdict(lambda: [0, 0])
+    by_ext: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for f, st in entries:
         ext = f.suffix.lower().lstrip(".") or NO_EXT_FOLDER
         by_ext[ext][0] += 1
@@ -614,7 +633,6 @@ def stats_dashboard(folder: Path):
         bar = f"{C.CYAN}{'█' * bar_len}{C.RESET}"
         print(f"  {C.MAGENTA}.{ext:<10}{C.RESET} {bar} {C.DIM}{count} files, {human_size(size)}{C.RESET}")
 
-    # By age
     now = datetime.now().timestamp()
     buckets = {"<1d": 0, "<1w": 0, "<1m": 0, "<1y": 0, "older": 0}
     for _, st in entries:
@@ -637,10 +655,12 @@ def stats_dashboard(folder: Path):
         bar = f"{C.GREEN}{'█' * bar_len}{C.RESET}"
         print(f"  {label:<6} {bar} {C.DIM}{count}{C.RESET}")
     print()
-    input(f"{C.DIM}Press Enter to continue...{C.RESET}")
+    pause()
 
 
-def main():
+def main() -> None:
+    if os.name == "nt":
+        os.system("")
     folder = Path.home() / "Downloads"
     if not folder.exists():
         folder = Path.cwd()
